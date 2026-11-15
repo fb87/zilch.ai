@@ -8,6 +8,7 @@
 use serde_json::{json, Value};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
+use zilch_ipc::llm::Role;
 use zilch_ipc::{ChatRequest, ExitStatus, Group, Message, ModelBinding, PlanTask, Syscall, SyscallResult, TicketId, ToolCall, ToolSpec};
 use zilch_kernel::{AcbView, Agent, Recipes, StepResult};
 
@@ -111,6 +112,8 @@ pub struct LlmAgent {
     order_start: bool,
     /// The new order, held while the history is digested.
     held_order: Option<Message>,
+    /// Resident only: the current order as it stands in the history (a restart goes back to it).
+    order: String,
 }
 
 impl LlmAgent {
@@ -119,6 +122,7 @@ impl LlmAgent {
             binding: Arc::new(RwLock::new(binding)),
             system,
             task: input.clone(),
+            order: input.clone(),
             input,
             tools,
             session,
@@ -249,10 +253,28 @@ impl Agent for LlmAgent {
     }
 
     fn restart(&mut self, summary: &str) -> bool {
-        self.messages.clear();
         self.calls.clear();
         self.local.clear();
-        self.input = format!("{}\n\n{summary}", self.task);
+        if self.resident {
+            // The main agent holds the whole session: only its attempt at the current order goes.
+            // Back to that order's message (or, when a compaction took it, just past a tool call
+            // whose results were dropped with the attempt), then the summary.
+            self.messages.extend(self.held_order.take());
+            match self.messages.iter().rposition(|m| m.role == Role::User && m.text() == self.order) {
+                Some(i) => self.messages.truncate(i + 1),
+                None => {
+                    if self.messages.last().is_some_and(|m| !m.tool_calls.is_empty()) {
+                        self.messages.pop();
+                    }
+                }
+            }
+            self.input = summary.to_string();
+        } else {
+            self.messages.clear();
+            self.input = format!("{}\n\n{summary}", self.task);
+        }
+        self.just_compacted = false;
+        self.order_start = false;
         self.phase = Phase::Start;
         true
     }
@@ -360,6 +382,7 @@ impl Agent for LlmAgent {
                         SyscallResult::Message(m) => m.body,
                         other => other.text(),
                     };
+                    self.order = text.clone();
                     self.messages.push(Message::user(text));
                 }
                 self.order_start = true;
@@ -656,8 +679,12 @@ impl Recipes for Book {
 
 /// The Developer's first message: its task, what it may write, and the rest of the plan.
 pub fn developer_brief(task: &PlanTask, context: &str) -> String {
-    let owned = if task.owned_paths.is_empty() { "any file (you run alone)".to_string() } else { task.owned_paths.join(", ") };
-    let mut s = format!("Task [{}] {}\n\n{}\n\nYou may write only: {owned}\n", task.id, task.title, task.task.trim());
+    let owned = if task.owned_paths.is_empty() {
+        "You may not write files: this task owns none.".to_string()
+    } else {
+        format!("You may write only: {}", task.owned_paths.join(", "))
+    };
+    let mut s = format!("Task [{}] {}\n\n{}\n\n{owned}\n", task.id, task.title, task.task.trim());
     if !task.acceptance.is_empty() {
         s.push_str("\nDone when:\n");
         for a in &task.acceptance {
@@ -671,7 +698,7 @@ pub fn developer_brief(task: &PlanTask, context: &str) -> String {
 /// Workspace, OS, date and AGENTS.md, read once when the book is made.
 pub fn environment(cwd: &Path) -> String {
     let mut s = format!(
-        "\n# Environment\n- Workspace: {}\n- OS: {}/{}\n- Date: {}\n",
+        "\n# Environment\n- Workspace: {}\n- OS: {}/{}\n- Date: {} (UTC)\n",
         cwd.display(),
         std::env::consts::OS,
         std::env::consts::ARCH,

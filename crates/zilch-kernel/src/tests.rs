@@ -1366,3 +1366,92 @@ fn a_served_main_agent_is_woken_when_idle_and_an_order_waits_for_its_compaction(
     assert_eq!(w.iter().filter(|b| b.ends_with("now")).count(), 2, "{w:?}");
     assert_eq!(w.iter().filter(|b| b.ends_with("cold")).count(), 2, "{w:?}");
 }
+
+#[test]
+fn a_planner_that_ends_takes_its_unfinished_plan_and_its_developers_with_it() {
+    // Seen in review: the planner was killed while its plan ran; the developers went on with nobody
+    // to report to, the next task still started, and a new planner was told to wait for that plan.
+    struct Main;
+    impl Agent for Main {
+        fn step(&mut self, _: &AcbView, wake: Vec<SyscallResult>) -> StepResult {
+            match wake.first().map(SyscallResult::text) {
+                Some(last) => StepResult::Syscalls(vec![Syscall::Serve { summary: last }]),
+                None => StepResult::Syscalls(vec![Syscall::Dispatch { agent: "plan".into(), brief: "build".into() }]),
+            }
+        }
+    }
+    struct B;
+    impl Recipes for B {
+        fn architect(&self, _: TicketId, _: &str) -> Box<dyn Agent> {
+            Box::new(Main)
+        }
+        fn developer(&self, _: TicketId, _: &PlanTask, _: &str) -> Box<dyn Agent> {
+            Box::new(Scripted(0, |_, _, _| StepResult::Syscalls(vec![tool("hang", json!({}))])))
+        }
+        fn subagent(&self, _: TicketId, _: &str, _: &str) -> Option<Box<dyn Agent>> {
+            let tasks = vec![task("T1", &[], &["a"]), task("T2", &["T1"], &["b"]), task("T3", &[], &["a"])];
+            Some(Box::new(Scripted(0, move |_, _, _| StepResult::Syscalls(vec![Syscall::SubmitPlan { tasks: tasks.clone() }]))))
+        }
+    }
+    let bus = Arc::new(EventBus::new());
+    let events = bus.subscribe(10_000);
+    let k = start(cfg(), Arc::new(FakeDrivers::default()), Arc::new(B), bus);
+    let mut run = Run { k, events, seen: vec![] };
+    run.k.send(Cmd::Order("build".into()));
+    run.wait(|e| matches!(e, KernelEvent::Spawned { title, .. } if title.starts_with("[T1]")));
+    run.k.send(Cmd::Kill(2)); // the planner
+    let (_, summary) = run.served();
+    assert!(summary.starts_with("The plan subagent did not finish"), "{summary}");
+    let stopped = run
+        .seen
+        .iter()
+        .any(|e| matches!(e, KernelEvent::Exited { pid: 3, report, .. } if report.contains("the agent that started this one ended")));
+    assert!(stopped, "its developer stops with it: {:#?}", run.seen);
+    let later = run.seen.iter().filter(|e| matches!(e, KernelEvent::Spawned { title, .. } if title.starts_with("[T"))).count();
+    assert_eq!(later, 1, "no further task of the dead plan starts (T3 waited for T1's files)");
+}
+
+#[test]
+fn the_loop_detector_starts_afresh_with_each_order_of_a_resident_agent() {
+    // The same call with the same result once per order is not a loop, however long the session.
+    struct Main;
+    impl Agent for Main {
+        fn step(&mut self, _: &AcbView, wake: Vec<SyscallResult>) -> StepResult {
+            if idle_wake(&wake) {
+                return StepResult::Syscalls(vec![Syscall::Recv]);
+            }
+            match wake.first() {
+                Some(SyscallResult::Output(out)) => StepResult::Syscalls(vec![Syscall::Serve { summary: out.clone() }]),
+                _ => StepResult::Syscalls(vec![tool("same", json!({}))]),
+            }
+        }
+    }
+    struct B;
+    impl Recipes for B {
+        fn architect(&self, _: TicketId, _: &str) -> Box<dyn Agent> {
+            Box::new(Main)
+        }
+        fn developer(&self, _: TicketId, _: &PlanTask, _: &str) -> Box<dyn Agent> {
+            unreachable!()
+        }
+    }
+    let bus = Arc::new(EventBus::new());
+    let events = bus.subscribe(10_000);
+    let k = start(cfg(), Arc::new(FakeDrivers::default()), Arc::new(B), bus);
+    let mut run = Run { k, events, seen: vec![] };
+    for n in 1..=6 {
+        run.k.send(Cmd::Order(format!("order {n}")));
+        let (ok, summary) = run.served();
+        assert!(ok && summary == "same result", "order {n}: {summary}");
+    }
+    assert!(!run.seen.iter().any(|e| matches!(e, KernelEvent::Signal { .. })), "no nudge, no restart: {:#?}", run.seen);
+}
+
+#[test]
+fn tasks_that_write_nothing_do_not_wait_for_each_other() {
+    let none: Vec<String> = vec![];
+    assert!(!plan::scopes_overlap(&none, &none) && !plan::scopes_overlap(&none, &["src".to_string()]));
+    let tasks = vec![task("T1", &[], &[]), task("T2", &[], &[]), task("T3", &[], &["src"])];
+    assert_eq!(plan::startable(&tasks, &[TaskStatus::Pending; 3]), vec![0, 1, 2]);
+    assert!(render_plan(&tasks).contains("[T1] T1  (writes no files)"), "{}", render_plan(&tasks));
+}

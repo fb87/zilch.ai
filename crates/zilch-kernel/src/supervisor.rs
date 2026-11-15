@@ -117,7 +117,7 @@ impl Supervisor {
             *n += 1;
             *n
         };
-        let all_failed = !calls.is_empty() && calls.iter().all(|c| c.result.starts_with("Error"));
+        let all_failed = !calls.is_empty() && calls.iter().all(|c| c.result.starts_with("Error:"));
         self.failing_steps = if all_failed { self.failing_steps + 1 } else { 0 };
 
         let reason = if let Some((name, n)) = repeated {

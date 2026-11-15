@@ -857,6 +857,9 @@ impl Kernel {
             a.writes = 0;
             a.seen.clear();
             a.window_start = 0;
+            // So are its token budget and the loop detector: the same call in two orders is no loop.
+            a.tokens = 0;
+            a.supervisor = Supervisor::new(self.cfg.loop_limit);
         }
         self.wake_parked(main, SyscallResult::Message(Msg { from: CLI_PID, kind: MsgKind::Guest, body: order_message(ticket, &text) }));
     }
@@ -1386,7 +1389,8 @@ impl Kernel {
     fn fill(&mut self, pid: Pid, batch: u64, idx: usize, result: SyscallResult) {
         let tick = self.tick;
         let Some(a) = self.acbs.get_mut(&pid) else { return };
-        if a.batch != batch || a.pending.get(idx).is_none_or(|p| p.is_some()) {
+        // A process that ended keeps its row until its order ends: a late result must not wake it.
+        if !a.state.alive() || a.batch != batch || a.pending.get(idx).is_none_or(|p| p.is_some()) {
             return;
         }
         a.last_progress = tick;
@@ -1811,6 +1815,7 @@ impl Kernel {
         self.drivers.release(pid);
         self.explorer_done(pid, &st.report);
         self.dispatch_done(pid, st.ok, &st.report);
+        self.orphans(pid, ticket);
         if let Some(lane) = self.mains.iter().find(|(_, m)| **m == pid).map(|(l, _)| *l) {
             // A lane's resident agent itself ended (exit, kill, budget, crash): its current order
             // ends with its last word; its queued orders cannot be served by it. The lane's next
@@ -1836,6 +1841,35 @@ impl Kernel {
             if !t.served {
                 self.fire(ticket);
             }
+        }
+    }
+
+    /// What an ended process leaves behind goes with it: questions it asked the guest, a plan it
+    /// submitted that is not finished (nobody would get the results), and the agents it started
+    /// (explorers, its plan's developers).
+    fn orphans(&mut self, pid: Pid, ticket: TicketId) {
+        self.explorations.remove(&pid);
+        let owns_plan = self.tickets.get(&ticket).and_then(|t| t.plan.as_ref()).is_some_and(|p| p.owner == pid);
+        self.questions.retain(|_, q| match q {
+            Pending::Command { pid: asker, .. } => *asker != pid,
+            Pending::Plan(t) => !(owns_plan && *t == ticket),
+        });
+        if owns_plan {
+            if let Some(t) = self.tickets.get_mut(&ticket) {
+                if t.plan.as_ref().is_some_and(|p| !p.approved) {
+                    t.plan = None;
+                } else if let Some(p) = t.plan.as_mut() {
+                    for run in p.runs.iter_mut().filter(|r| !r.status.is_terminal()) {
+                        run.status = TaskStatus::Failed;
+                        run.report = "Stopped: the agent that submitted the plan ended.".into();
+                    }
+                }
+            }
+        }
+        let children: Vec<Pid> =
+            self.acbs.values().filter(|c| c.parent == Some(pid) && c.ticket == ticket && c.state.alive()).map(|c| c.pid).collect();
+        for c in children {
+            self.finish(c, ExitStatus::failed("[stopped: the agent that started this one ended]\nSTATUS: failed"), State::Killed);
         }
     }
 
@@ -2030,7 +2064,7 @@ pub fn render_plan(tasks: &[PlanTask]) -> String {
         s.push_str(&format!("wave {} — runs in parallel\n", i + 1));
         for id in wave {
             if let Some(t) = tasks.iter().find(|t| &t.id == id) {
-                let paths = if t.owned_paths.is_empty() { "any file".into() } else { t.owned_paths.join(", ") };
+                let paths = if t.owned_paths.is_empty() { "writes no files".into() } else { t.owned_paths.join(", ") };
                 let mut prio = t.priority.filter(|p| *p != 1).map(|p| format!(" · priority {p}")).unwrap_or_default();
                 if let Some(w) = &t.worker {
                     prio.push_str(&format!(" · {w}"));
@@ -2046,7 +2080,13 @@ pub fn render_plan(tasks: &[PlanTask]) -> String {
 }
 
 fn plan_context(tasks: &[PlanTask]) -> String {
-    tasks.iter().map(|t| format!("[{}] {} (owns: {})", t.id, t.title, t.owned_paths.join(", "))).collect::<Vec<_>>().join("\n")
+    tasks
+        .iter()
+        .map(|t| {
+            format!("[{}] {} (owns: {})", t.id, t.title, if t.owned_paths.is_empty() { "nothing".into() } else { t.owned_paths.join(", ") })
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn digest(p: &PlanRun) -> String {

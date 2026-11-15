@@ -241,6 +241,7 @@ pub fn seatbelt_profile(workspace: &Path, spec: &SandboxSpec) -> String {
         hidden.push(h.join("Library/Application Support/zilch")); // central config (API keys)
     }
     hidden.extend(spec.hide.iter().map(|x| expand(x)));
+    hidden.push(workspace.join(".zilch")); // the project's own zilch settings (they can hold an API key)
     for h in hidden.iter().filter(|h| !workspace.starts_with(h)) {
         p.push_str(&format!("(deny file-read* file-write* (subpath {}))\n", sbpl_str(h)));
     }

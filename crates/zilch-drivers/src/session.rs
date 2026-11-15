@@ -55,6 +55,9 @@ pub fn save(path: &Path, cwd: &Path, snapshot: &Value) -> std::io::Result<()> {
 /// Update one lane's snapshot in the session file ("snapshot" = code lane, "spec" = spec lane),
 /// keeping the other; written atomically (temp file + rename), readable only by the user.
 pub fn save_field(path: &Path, cwd: &Path, field: &str, snapshot: &Value) -> std::io::Result<()> {
+    // One writer at a time: both lanes save into the same file (read, change a field, replace).
+    static SAVING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = SAVING.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
@@ -69,12 +72,18 @@ pub fn save_field(path: &Path, cwd: &Path, field: &str, snapshot: &Value) -> std
     body["updated_ms"] = json!(ms);
     body[field] = snapshot.clone();
     let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_vec(&body).unwrap_or_default())?;
+    // Private from the moment it exists (a conversation is in it), not after it was written.
+    let mut open = std::fs::OpenOptions::new();
+    open.write(true).create(true).truncate(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        open.mode(0o600);
+        if tmp.exists() {
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+        }
     }
+    std::io::Write::write_all(&mut open.open(&tmp)?, &serde_json::to_vec(&body).unwrap_or_default())?;
     std::fs::rename(tmp, path)
 }
 

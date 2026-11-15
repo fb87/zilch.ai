@@ -134,7 +134,7 @@ pub struct PlanTask {
     pub task: String,
     #[serde(default)]
     pub depends_on: Vec<String>,
-    /// Globs the Developer may write. Empty = may touch anything (runs alone).
+    /// Files, directories or globs the Developer may write. Empty = it writes nothing.
     #[serde(default)]
     pub owned_paths: Vec<String>,
     /// How to tell the task is done ("cargo test export::json passes").
@@ -282,7 +282,7 @@ impl SyscallResult {
     pub fn ok(&self) -> bool {
         match self {
             SyscallResult::Failed(_) => false,
-            SyscallResult::Output(s) => !s.starts_with("Error"),
+            SyscallResult::Output(s) => !s.starts_with("Error:"),
             _ => true,
         }
     }
@@ -611,4 +611,18 @@ mod target_tests {
 
 fn is_zero_u64(n: &u64) -> bool {
     *n == 0
+}
+
+#[cfg(test)]
+mod result_tests {
+    use super::*;
+
+    #[test]
+    fn output_that_merely_starts_with_the_word_error_is_not_a_failure() {
+        // A grep hit in ErrorBoundary.tsx, a file list starting with Errors.md: fine results.
+        assert!(SyscallResult::Output("ErrorBoundary.tsx:12: export class ErrorBoundary".into()).ok());
+        assert!(SyscallResult::Output("Errors.md\nREADME.md".into()).ok());
+        assert!(!SyscallResult::Output("Error: cannot read x: No such file".into()).ok());
+        assert!(!SyscallResult::Failed("denied".into()).ok());
+    }
 }

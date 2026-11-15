@@ -51,7 +51,13 @@ pub fn complete(
         anyhow::bail!("cancelled");
     }
     let mut usage = acc.usage;
+    // Stopped at the output limit: say so, or a reply that ends mid-sentence reads as complete.
+    let truncated = matches!(acc.finish.as_deref(), Some("length" | "max_tokens" | "incomplete"));
     let mut msg = acc.finish();
+    if truncated && msg.tool_calls.is_empty() {
+        let text = msg.content.take().unwrap_or_default();
+        msg.content = Some(format!("{text}\n\n[the reply stopped here: it reached the model's output limit (max_tokens)]"));
+    }
     if cut {
         let text = msg.content.take().unwrap_or_default();
         if usage.prompt_tokens == 0 {

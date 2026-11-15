@@ -517,3 +517,45 @@ fn an_idle_wake_compacts_a_long_history_and_then_waits_again() {
     assert!(req.messages[1].text().starts_with("<conversation-summary>") && req.messages[1].text().contains("read a lot"));
     assert!(compact::estimate_tokens("", &req.messages, &[]) < 10_000);
 }
+
+#[test]
+fn a_restarted_main_agent_keeps_the_session_and_retries_the_current_order() {
+    // Before: a restart cleared the whole conversation and started the session's FIRST order again.
+    let mut a = LlmAgent::new(ModelBinding::default(), "s".into(), "Order #1: hi".into(), vec![], "x".into()).resident();
+    let view = AcbView { pid: 1, ticket: 1, group: Group::Architecture, steps: 0, notes: vec![] };
+    let reply = |t: &str| SyscallResult::Completion { message: Message::assistant(t), usage: Usage::default(), cut: false };
+    a.step(&view, vec![]);
+    a.step(&view, vec![reply("Hello!")]);
+    let order = SyscallResult::Message(zilch_ipc::Msg { from: 0, kind: zilch_ipc::MsgKind::Guest, body: "Order #2: fix it".into() });
+    a.step(&view, vec![order]);
+    // Its reply to order 2 calls a tool; the supervisor restarts it before the result is read.
+    let mut call = Message::assistant("");
+    call.tool_calls = vec![zilch_ipc::ToolCall {
+        id: "c1".into(),
+        kind: "function".into(),
+        function: zilch_ipc::llm::FunctionCall { name: "dispatch".into(), arguments: r#"{"agent":"plan","brief":"b"}"#.into() },
+    }];
+    a.step(&view, vec![SyscallResult::Completion { message: call, usage: Usage::default(), cut: false }]);
+    assert!(a.restart("[supervisor] stopped: you looped"));
+    let StepResult::Syscalls(c) = a.step(&view, vec![]) else { panic!() };
+    let Syscall::Complete(req) = &c[0] else { panic!() };
+    let texts: Vec<&str> = req.messages.iter().map(|m| m.text()).collect();
+    assert_eq!(texts[1..], ["Order #1: hi", "Hello!", "Order #2: fix it", "[supervisor] stopped: you looped"]);
+    assert!(req.messages.iter().all(|m| m.tool_calls.is_empty()), "no tool call is left without its result");
+}
+
+#[test]
+fn a_task_that_owns_no_files_is_told_so() {
+    let t = PlanTask {
+        id: "T1".into(),
+        title: "check".into(),
+        task: "run the tests".into(),
+        depends_on: vec![],
+        owned_paths: vec![],
+        acceptance: vec![],
+        priority: None,
+        worker: None,
+    };
+    let brief = developer_brief(&t, "");
+    assert!(brief.contains("You may not write files") && !brief.contains("any file"), "{brief}");
+}

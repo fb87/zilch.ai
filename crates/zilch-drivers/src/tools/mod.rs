@@ -234,8 +234,14 @@ pub fn resolve_checked(cwd: &Path, sandbox: bool, p: &str, write: bool) -> Resul
             }
         );
     }
-    if write && real.strip_prefix(&root).ok().and_then(|r| r.components().next()).is_some_and(|c| c.as_os_str() == ".git") {
+    let top = real.strip_prefix(&root).ok().and_then(|r| r.components().next()).map(|c| c.as_os_str().to_os_string());
+    if write && top.as_deref().is_some_and(|c| c == ".git") {
         anyhow::bail!("access denied: writing inside .git/ is not allowed");
+    }
+    // zilch's own project settings: they can hold an API key (which would go to the model and the
+    // log), and what is written there configures the next session (sandbox, hooks).
+    if top.as_deref().is_some_and(|c| c == ".zilch") {
+        anyhow::bail!("access denied: .zilch/ holds zilch's own settings and is not available to agents");
     }
     Ok(abs)
 }

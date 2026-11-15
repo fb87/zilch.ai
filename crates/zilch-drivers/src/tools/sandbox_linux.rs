@@ -152,7 +152,7 @@ unsafe fn setup_mounts(h: &HelperSpec) -> Result<(), String> {
         if fd < 0 {
             return Err(err(&format!("open {}", w.display())));
         }
-        handles.push((w.clone(), fd));
+        handles.push((w.clone(), fd, w.is_file()));
     }
 
     // Private scratch space.
@@ -164,10 +164,13 @@ unsafe fn setup_mounts(h: &HelperSpec) -> Result<(), String> {
     }
 
     // Writable binds (new mounts, so the read-only pass below skips them).
-    for (w, fd) in handles {
+    for (w, fd, is_file) in handles {
         if !w.exists() {
             // Hidden under the new /tmp: recreate the mount point inside it.
-            if w.is_file() {
+            if is_file {
+                if let Some(dir) = w.parent() {
+                    let _ = std::fs::create_dir_all(dir);
+                }
                 let _ = std::fs::File::create(&w);
             } else {
                 std::fs::create_dir_all(&w).map_err(|e| format!("mkdir {}: {e}", w.display()))?;
@@ -202,6 +205,8 @@ unsafe fn setup_mounts(h: &HelperSpec) -> Result<(), String> {
     // Hide secrets (these mounts become read-only in the pass below).
     let mut hidden: Vec<PathBuf> = home.iter().flat_map(|h| DEFAULT_HIDDEN.iter().map(move |p| h.join(p))).collect();
     hidden.extend(spec.hide.iter().map(|p| expand(p)));
+    // The project's own zilch settings (they can hold an API key).
+    hidden.push(ws.join(".zilch"));
     for p in hidden.iter().filter(|p| !ws.starts_with(p)) {
         if p.is_dir() {
             mount(Some(OsStr::new("tmpfs")), p, Some("tmpfs"), libc::MS_NOSUID | libc::MS_NODEV, Some("size=4k,mode=0700"))?;

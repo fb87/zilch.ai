@@ -106,7 +106,9 @@ impl Tool for Bash {
         let collected = Arc::new(Mutex::new(Vec::<u8>::new()));
         let sink = collected.clone();
         let progress = ctx.progress.clone();
+        let (drained_tx, drained) = std::sync::mpsc::channel::<()>();
         std::thread::spawn(move || {
+            let _at_eof = drained_tx; // dropped when the pipe closes: everything was read
             let mut chunk = [0u8; 8192];
             let mut last_emit = Instant::now();
             loop {
@@ -155,7 +157,9 @@ impl Tool for Bash {
         drop(guard);
         let _ = child.kill();
         let _ = child.wait();
-        std::thread::sleep(Duration::from_millis(20));
+        // Usually the pipe is closed by now and this returns at once; a process that escaped the
+        // group kill and still holds it gets a short grace, then we go on with what was read.
+        let _ = drained.recv_timeout(Duration::from_millis(500));
         let buf = std::mem::take(&mut *collected.lock().unwrap());
         let out = truncate_output(&compress_output(&String::from_utf8_lossy(&buf)), 30_000);
         Ok(match outcome {

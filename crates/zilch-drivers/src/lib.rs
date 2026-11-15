@@ -80,10 +80,10 @@ pub struct DriverSet {
     hashes: Mutex<HashMap<Pid, ReadHashes>>,
     /// Per process: what read_file / grep / glob showed it that is still in its context.
     shown: Mutex<HashMap<Pid, tools::Shown>>,
-    /// Per process: size of its last model request (messages, characters). A smaller next request
-    /// means history was removed (compaction, a restart with a summary, dropped reasoning), so
-    /// what it was shown may be gone: its `shown` memory is cleared.
-    last_request: Mutex<HashMap<Pid, (usize, usize)>>,
+    /// Per process: the length of each message of its last model request. The next request must
+    /// start with the same messages; if one is gone or changed (compaction, an elided tool output,
+    /// a restart with a summary), what it was shown may be gone: its `shown` memory is cleared.
+    last_request: Mutex<HashMap<Pid, Vec<usize>>>,
     /// The repository map behind repo_map / find_definition and the lead agents' overview.
     repo_map: Arc<Mutex<repomap::RepoMap>>,
     backends: HashMap<String, Arc<dyn Backend>>,
@@ -173,13 +173,17 @@ impl DriverSet {
         self.repo_map.lock().unwrap().overview(max_chars)
     }
 
-    /// Remember the size of a process's model request; when it is smaller than its previous one,
-    /// forget what read_file / grep / glob showed it (those outputs may no longer be in its context).
+    /// Remember the shape of a process's model request; when it does not continue the previous one
+    /// (a message is gone or was shortened), forget what read_file / grep / glob showed it: those
+    /// outputs may no longer be in its context. Comparing totals would miss an old output elided in
+    /// the same step that added a larger new one.
     fn note_request(&self, pid: Pid, req: &zilch_ipc::ChatRequest) {
-        let chars: usize = req.messages.iter().map(|m| m.content.as_ref().map_or(0, String::len)).sum();
-        let now = (req.messages.len(), chars);
-        let shrank = self.last_request.lock().unwrap().insert(pid, now).is_some_and(|(n, c)| now.0 < n || now.1 < c);
-        if shrank {
+        let now: Vec<usize> = req.messages.iter().map(|m| m.content.as_ref().map_or(0, String::len)).collect();
+        let rewritten = match self.last_request.lock().unwrap().insert(pid, now.clone()) {
+            Some(before) => before.len() > now.len() || before.iter().zip(&now).any(|(a, b)| a != b),
+            None => false,
+        };
+        if rewritten {
             if let Some(s) = self.shown.lock().unwrap().get(&pid) {
                 s.lock().unwrap().clear();
             }
@@ -320,6 +324,15 @@ mod shown_tests {
         d.run(&ctx, ask(6)); // history grew: the earlier output is still there
         assert!(d.run(&ctx, grep()).text().starts_with("[same result"));
         d.run(&ctx, ask(2)); // history shrank (compaction): send it again
+        assert!(d.run(&ctx, grep()).text().contains("a.rs:1:"));
+        // An old output elided while the history grew overall: also sent again.
+        assert!(d.run(&ctx, grep()).text().starts_with("[same result"));
+        let mut longer = ask(5);
+        if let Syscall::Complete(r) = &mut longer {
+            r.messages[1] = Message::user("x");
+            r.messages[4] = Message::user("y".repeat(500));
+        }
+        d.run(&ctx, longer);
         assert!(d.run(&ctx, grep()).text().contains("a.rs:1:"));
     }
 }

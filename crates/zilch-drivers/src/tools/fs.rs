@@ -294,6 +294,14 @@ mod sandbox_tests {
         std::fs::write(ws.join(".git/HEAD"), "ref: refs/heads/main").unwrap();
         assert!(ReadFile.call(json!({"path":".git/HEAD"}), &c).is_ok());
 
+        // zilch's own project settings (they may hold an API key) are out of reach, both ways.
+        std::fs::create_dir_all(ws.join(".zilch")).unwrap();
+        std::fs::write(ws.join(".zilch/config.toml"), "api_key = \"sk-secret\"").unwrap();
+        let denied = ReadFile.call(json!({"path":".zilch/config.toml"}), &c).unwrap_err().to_string();
+        assert!(denied.contains(".zilch/ holds zilch's own settings"), "{denied}");
+        assert!(WriteFile.call(json!({"path":".zilch/config.toml","content":"sandbox = false"}), &c).is_err());
+        assert!(GrepTool.call(json!({"pattern":"sk-secret","path":".zilch"}), &c).is_err());
+
         // Opt-out works.
         let open = ctx(&ws, false);
         assert!(ReadFile.call(json!({"path":"../secret.txt"}), &open).unwrap().contains("TOP SECRET"));

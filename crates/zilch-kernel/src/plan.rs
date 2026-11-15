@@ -77,11 +77,11 @@ pub fn path_matches(pattern: &str, path: &str) -> bool {
     globset::GlobBuilder::new(pattern).literal_separator(true).build().map(|g| g.compile_matcher().is_match(path)).unwrap_or(false)
 }
 
-/// Conservative overlap test between two write scopes ("anything" overlaps everything): one
-/// pattern covers the other, or two globs could match the same file.
+/// Conservative overlap test between two write scopes: one pattern covers the other, or two globs
+/// could match the same file. A task that owns nothing writes nothing, so it overlaps with nobody.
 pub fn scopes_overlap(a: &[String], b: &[String]) -> bool {
     if a.is_empty() || b.is_empty() {
-        return true;
+        return false;
     }
     let is_glob = |p: &str| p.contains(['*', '?', '[', '{']);
     a.iter().any(|x| {
